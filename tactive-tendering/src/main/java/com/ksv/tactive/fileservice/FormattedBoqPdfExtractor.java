@@ -543,10 +543,34 @@ public class FormattedBoqPdfExtractor {
                     currentRow.append(0, pl.code);
                 }
                 currentRow.append(1, pl.desc);
-                if (!pl.qty.isBlank() && currentRow.cells[qtyCol].isBlank()) currentRow.append(qtyCol, pl.qty);
-                if (!pl.uom.isBlank() && currentRow.cells[uomCol].isBlank()) currentRow.append(uomCol, pl.uom);
-                if (!pl.rate.isBlank() && currentRow.cells[rateCol].isBlank()) currentRow.append(rateCol, pl.rate);
-                if (!pl.amount.isBlank() && currentRow.cells[amountCol].isBlank()) currentRow.append(amountCol, pl.amount);
+                if (!pl.qty.isBlank()) {
+                    if (currentRow.cells[qtyCol].isBlank()) {
+                        currentRow.append(qtyCol, pl.qty);
+                    } else if (!isActualNumber(currentRow.cells[qtyCol]) && isActualNumber(pl.qty)) {
+                        currentRow.cells[qtyCol] = pl.qty;
+                    }
+                }
+                if (!pl.uom.isBlank()) {
+                    if (currentRow.cells[uomCol].isBlank()) {
+                        currentRow.append(uomCol, pl.uom);
+                    } else if (!hasMeaningfulUnit(currentRow.cells[uomCol]) && hasMeaningfulUnit(pl.uom)) {
+                        currentRow.cells[uomCol] = pl.uom;
+                    }
+                }
+                if (!pl.rate.isBlank()) {
+                    if (currentRow.cells[rateCol].isBlank()) {
+                        currentRow.append(rateCol, pl.rate);
+                    } else if (!isActualNumber(currentRow.cells[rateCol]) && isActualNumber(pl.rate)) {
+                        currentRow.cells[rateCol] = pl.rate;
+                    }
+                }
+                if (!pl.amount.isBlank()) {
+                    if (currentRow.cells[amountCol].isBlank()) {
+                        currentRow.append(amountCol, pl.amount);
+                    } else if (!isActualNumber(currentRow.cells[amountCol]) && isActualNumber(pl.amount)) {
+                        currentRow.cells[amountCol] = pl.amount;
+                    }
+                }
             }
             previousLineY = pl.centerY;
         }
