@@ -15,6 +15,7 @@ public class CorsConfig {
                 "https://tactive-tendering-ui.onrender.com",
                 "https://tactive-tendering-contractor-form.onrender.com",
                 "http://182.20.10.1",
+                "http://182.20.10.5",
                 "http://20.233.8.189"
                 ));
         configuration.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
