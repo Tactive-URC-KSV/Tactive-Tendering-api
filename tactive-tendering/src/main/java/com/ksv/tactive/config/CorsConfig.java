@@ -11,7 +11,9 @@ public class CorsConfig {
     CorsConfigurationSource corsConfigurationSource() {
         CorsConfiguration configuration = new CorsConfiguration();
         configuration.setAllowedOrigins(List.of("http://localhost:5173",
+                "http://127.0.0.1:5173",
                 "http://localhost:5174",
+                "http://127.0.0.1:5174",
                 "https://tactive-tendering-ui.onrender.com",
                 "https://tactive-tendering-contractor-form.onrender.com",
                 "http://182.20.10.1",
