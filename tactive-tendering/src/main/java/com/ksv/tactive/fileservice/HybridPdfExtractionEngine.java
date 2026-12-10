@@ -1,6 +1,7 @@
 package com.ksv.tactive.fileservice;
 
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.apache.pdfbox.rendering.PDFRenderer;
 import org.apache.pdfbox.text.PDFTextStripper;
 import org.apache.pdfbox.text.TextPosition;
@@ -13,6 +14,7 @@ import technology.tabula.extractors.SpreadsheetExtractionAlgorithm;
 import java.util.ArrayList;
 import java.util.List;
 import java.awt.Rectangle;
+import java.awt.image.BufferedImage;
 
 @Service
 public class HybridPdfExtractionEngine {
@@ -42,7 +44,6 @@ public class HybridPdfExtractionEngine {
 
     /**
      * Extracts table rows from a PDF page using a hybrid approach.
-     * Detects and rejects fully scanned pages.
      * Uses Tabula for selectable text and Java OCR for scanned or poorly structured tables.
      * 
      * @param document The PDDocument.
@@ -50,7 +51,8 @@ public class HybridPdfExtractionEngine {
      * @param pageIndex 1-based index of the page in the document.
      * @return List of rows (each row is a List of Strings representing cells).
      */
-    public List<List<String>> extractTableRows(PDDocument document, Page page, int pageIndex) throws Exception {
+    List<List<String>> extractTableRows(PDDocument document, Page page, int pageIndex,
+                                       JavaOcrTableService.TableLayout layout) throws Exception {
         
         PDFTextStripper stripper = new PDFTextStripper();
         stripper.setStartPage(pageIndex);
@@ -58,19 +60,31 @@ public class HybridPdfExtractionEngine {
         String pageText = stripper.getText(document);
         
         List<List<String>> rows = new ArrayList<>();
+        BufferedImage image = null;
 
         // If the page has sufficient text, try Tabula
         if (pageText != null && pageText.trim().length() >= 50) {
             List<List<String>> formattedRows = formattedBoqPdfExtractor.extractRows(document, pageIndex);
-            if (formattedRows.size() > 1) {
+            if (formattedRows.size() > 1 && !PdfFileService.hasMergedBoqHeader(formattedRows.getFirst())) {
                 return formattedRows;
             }
 
             List<JavaOcrTableService.OcrWord> positionedWords =
                     extractPositionedWords(document, pageIndex);
+            var resources = document.getPage(pageIndex - 1).getResources();
+            if (resources != null) {
+                for (var name : resources.getXObjectNames()) {
+                    if (!(resources.getXObject(name) instanceof PDImageXObject)) continue;
+                    image = new PDFRenderer(document).renderImageWithDPI(pageIndex - 1, 300);
+                    var gridRows = javaOcrTableService.readPositionedGrid(
+                            image, positionedWords, page.getWidth(), page.getHeight(), layout, pageIndex);
+                    if (!gridRows.isEmpty()) return gridRows;
+                    break;
+                }
+            }
             List<List<String>> positionedRows = javaOcrTableService.toBoqRows(
                     positionedWords, (int) Math.round(page.getWidth()), (int) Math.round(page.getHeight()));
-            if (positionedRows.size() > 1) {
+            if (positionedRows.size() > 1 && !PdfFileService.hasMergedBoqHeader(positionedRows.getFirst())) {
                 return positionedRows;
             }
 
@@ -91,10 +105,9 @@ public class HybridPdfExtractionEngine {
             }
         }
 
-        if (rows.isEmpty() || !hasMinimumColumns(rows, 3)) {
-            PDFRenderer renderer = new PDFRenderer(document);
-            var image = renderer.renderImageWithDPI(pageIndex - 1, 300);
-            List<List<List<String>>> ocrTables = javaOcrTableService.extractTableFromImage(image);
+        if (rows.isEmpty() || !hasMinimumColumns(rows, 3) || PdfFileService.hasMergedBoqHeader(rows.getFirst())) {
+            if (image == null) image = new PDFRenderer(document).renderImageWithDPI(pageIndex - 1, 300);
+            List<List<List<String>>> ocrTables = javaOcrTableService.extractTableFromImage(image, layout, pageIndex);
             List<List<String>> ocrRows = new ArrayList<>();
             for (List<List<String>> ocrTable : ocrTables) {
                 ocrRows.addAll(ocrTable);
@@ -104,7 +117,7 @@ public class HybridPdfExtractionEngine {
             }
         }
 
-        return rows;
+        return !rows.isEmpty() && PdfFileService.hasMergedBoqHeader(rows.getFirst()) ? List.of() : rows;
     }
 
     private List<JavaOcrTableService.OcrWord> extractPositionedWords(
@@ -127,7 +140,7 @@ public class HybridPdfExtractionEngine {
                     }
 
                     double x = position.getXDirAdj();
-                    double y = position.getYDirAdj();
+                    double y = position.getYDirAdj() - position.getHeightDir();
                     double characterRight = x + position.getWidthDirAdj();
                     double characterBottom = y + position.getHeightDir();
                     if (wordText.isEmpty()) {

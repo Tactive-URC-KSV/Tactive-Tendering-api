@@ -67,6 +67,7 @@ public class PdfFileService {
 			int endPage = validatePageRange(document, startPage, requestedEndPage);
 
 			PageIterator iterator = new ObjectExtractor(document).extract();
+			JavaOcrTableService.TableLayout ocrLayout = new JavaOcrTableService.TableLayout();
 			List<String> headers = null;
 			int currentPageNumber = 0;
 
@@ -78,7 +79,7 @@ public class PdfFileService {
 				if (page == null) continue;
 
 				try {
-					List<List<String>> rows = hybridPdfExtractionEngine.extractTableRows(document, page, currentPageNumber);
+					List<List<String>> rows = hybridPdfExtractionEngine.extractTableRows(document, page, currentPageNumber, ocrLayout);
 					List<List<String>> tableRows = rowsFromBoqHeader(rows);
 					if (!tableRows.isEmpty()) {
 						headers = tableRows.get(0);
@@ -95,6 +96,8 @@ public class PdfFileService {
 
 	private static final java.util.regex.Pattern CODE_IN_DESC = java.util.regex.Pattern.compile(
 			"(?i)^([a-z]{1,3}|\\d+(?:\\.\\d+)*)[.)\\s]+(.*)$");
+	private static final java.util.regex.Pattern COMPOUND_ITEM_CODE = java.util.regex.Pattern.compile(
+			"(?i)^\\d+(?:\\.\\d+)+(?:\\s*\\([a-z0-9]+\\)[a-z]?)?$");
 
 	private static boolean isValidExtractedCode(
 			String code, String restDesc, String uom, String qty) {
@@ -156,22 +159,20 @@ public class PdfFileService {
 		int searchLimit = Math.min(populatedRows.size(), 15);
 		for (int i = 0; i < searchLimit; i++) {
 			List<String> row = populatedRows.get(i);
+			if (isStructuredBoqHeader(row)) {
+				return populatedRows.subList(i, populatedRows.size());
+			}
 			long nonBlankCellCount = row.stream().filter(c -> c != null && !c.isBlank()).count();
 			if (nonBlankCellCount < 2) {
 				continue;
 			}
 
-			String headerText = row.stream()
+			int keywordScore = (int) row.stream()
 					.filter(Objects::nonNull)
-					.map(value -> value.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", ""))
-					.reduce("", String::concat);
-
-			int keywordScore = 0;
-			for (String keyword : COMMON_HEADER_KEYWORDS) {
-				if (headerText.contains(keyword)) {
-					keywordScore++;
-				}
-			}
+					.map(PdfFileService::normalizeHeader)
+					.filter(COMMON_HEADER_KEYWORDS::contains)
+					.distinct()
+					.count();
 
 			if (keywordScore > maxKeywordScore) {
 				maxKeywordScore = keywordScore;
@@ -196,6 +197,38 @@ public class PdfFileService {
 
 		// Fallback: return populated rows starting from index 0
 		return populatedRows;
+	}
+
+	static boolean isStructuredBoqHeader(List<String> row) {
+		if (hasMergedBoqHeader(row)) return false;
+		Set<String> fields = new HashSet<>();
+		for (String cell : row) {
+			if (cell == null) continue;
+			String field = boqHeaderField(cell);
+			if (!field.isEmpty()) fields.add(field);
+		}
+		return fields.contains("description") && fields.size() >= 3;
+	}
+
+	static boolean hasMergedBoqHeader(List<String> row) {
+		return row.stream().filter(Objects::nonNull).map(PdfFileService::normalizeHeader)
+				.anyMatch(header -> header.matches("(boq|item)?code(activityname|itemdescription|description)"));
+	}
+
+	static String boqHeaderField(String cell) {
+		return switch (normalizeHeader(cell)) {
+			case "item", "itemno", "itemnumber", "itemcode", "srno", "sno", "serialno", "serialnumber",
+					"no", "code", "boqcode" -> "code";
+			case "description", "activityname", "itemdescription", "desc", "particular", "particulars", "workdescription",
+					"descriptionofwork" -> "description";
+			case "unit", "uom", "unitofmeasure", "unitofmeasurement" -> "unit";
+			case "quantity", "qty", "boqquantity", "boqqty", "estimatedquantity", "estimatedqty", "estquantity", "estqty" -> "quantity";
+			default -> "";
+		};
+	}
+
+	private static String normalizeHeader(String value) {
+		return value.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
 	}
 
 	private static boolean isNumericDataRow(List<String> row) {
@@ -361,6 +394,7 @@ public class PdfFileService {
 			hybridPdfExtractionEngine.validatePdfDocument(document);
 			ObjectExtractor oe = new ObjectExtractor(document);
 			PageIterator iterator = oe.extract();
+			JavaOcrTableService.TableLayout ocrLayout = new JavaOcrTableService.TableLayout();
 			List<String> headers = null;
 			int currentPageNumber = 0;
 			while (iterator.hasNext()) {
@@ -370,7 +404,7 @@ public class PdfFileService {
 
 				List<List<String>> rows = new ArrayList<>();
 				try {
-					rows = hybridPdfExtractionEngine.extractTableRows(document, page, currentPageNumber);
+					rows = hybridPdfExtractionEngine.extractTableRows(document, page, currentPageNumber, ocrLayout);
 				} catch (Exception e) {
 					continue;
 				}
@@ -648,6 +682,7 @@ public class PdfFileService {
 
 			ObjectExtractor oe = new ObjectExtractor(document);
 			PageIterator iterator = oe.extract();
+			JavaOcrTableService.TableLayout ocrLayout = new JavaOcrTableService.TableLayout();
 
 			int globalRowCounter = 0;
 			int serialNumber = 1;
@@ -669,7 +704,7 @@ public class PdfFileService {
 				boolean pageBreakFound = containsPageBreakWord(document, currentPageNumber, pageBreakWord);
 				List<List<String>> rows = new ArrayList<>();
 				try {
-					rows = hybridPdfExtractionEngine.extractTableRows(document, page, currentPageNumber);
+					rows = hybridPdfExtractionEngine.extractTableRows(document, page, currentPageNumber, ocrLayout);
 				} catch (Exception e) {
 					throw new IOException("Failed to extract BOQ data from PDF page "
 							+ currentPageNumber + ".", e);
@@ -936,7 +971,12 @@ public class PdfFileService {
 								&& uomFromQuantity != null) {
 							boq.setUom(uomFromQuantity);
 						}
-						normalizePdfItemCodeAndDescription(boq);
+						boolean standaloneActivityCode = normalizedHeaders != null && normalizedHeaders.contains("code")
+								&& normalizedHeaders.contains("activityname") && boq.getBoqCode() != null
+								&& boq.getBoqCode().matches("\\d+");
+						if (!standaloneActivityCode) {
+							normalizePdfItemCodeAndDescription(boq);
+						}
 
 						if ((boq.getBoqCode() == null || boq.getBoqCode().isBlank()) && boq.getBoqName() != null) {
 							java.util.regex.Matcher m = CODE_IN_DESC.matcher(boq.getBoqName());
@@ -989,7 +1029,7 @@ public class PdfFileService {
 
 	static void normalizePdfItemCodeAndDescription(ExcelExtractBOQ boq) {
 		String rawCode = boq.getBoqCode();
-		if (rawCode == null || rawCode.isBlank()) {
+		if (rawCode == null || rawCode.isBlank() || COMPOUND_ITEM_CODE.matcher(rawCode.trim()).matches()) {
 			return;
 		}
 

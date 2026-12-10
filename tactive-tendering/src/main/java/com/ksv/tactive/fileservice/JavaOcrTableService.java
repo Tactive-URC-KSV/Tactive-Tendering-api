@@ -2,6 +2,7 @@ package com.ksv.tactive.fileservice;
 
 import net.sourceforge.tess4j.ITessAPI;
 import net.sourceforge.tess4j.Tesseract;
+import net.sourceforge.tess4j.TesseractException;
 import net.sourceforge.tess4j.Word;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -13,6 +14,7 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -72,19 +74,310 @@ public class JavaOcrTableService {
         this.language = language;
     }
 
-    public List<List<List<String>>> extractTableFromImage(BufferedImage image) throws Exception {
-        Path tessdataPath = resolveTessdataPath();
-        Tesseract tesseract = new Tesseract();
-        tesseract.setDatapath(tessdataPath.toString());
-        tesseract.setLanguage(language);
-        List<Word> recognizedWords = tesseract.getWords(image, ITessAPI.TessPageIteratorLevel.RIL_WORD);
+    List<List<List<String>>> extractTableFromImage(BufferedImage image, TableLayout layout, int pageNumber)
+            throws Exception {
+        Tesseract tesseract = createTesseract();
+        for (OcrTableGrid grid : OcrTableGrid.findCandidates(image)) {
+            List<String> headers = readGridHeaders(tesseract, image, grid);
+            if (PdfFileService.isStructuredBoqHeader(headers)) {
+                layout.remember(grid, headers, image.getWidth(), pageNumber);
+                return List.of(readGridRows(tesseract, image, grid, headers));
+            }
+        }
 
-        List<OcrWord> words = recognizedWords.stream()
+        OcrTableGrid continuation = layout.continuation(image, pageNumber);
+        if (continuation != null) {
+            layout.remember(continuation, layout.headers, image.getWidth(), pageNumber);
+            return List.of(readGridRows(tesseract, image, continuation, layout.headers));
+        }
+        List<List<String>> table = toBoqRows(recognizeWords(tesseract, image), image.getWidth(), image.getHeight());
+        return table.size() > 1 ? List.of(table) : List.of();
+    }
+
+    private Tesseract createTesseract() throws IOException {
+        Tesseract tesseract = new Tesseract();
+        tesseract.setDatapath(resolveTessdataPath().toString());
+        tesseract.setLanguage(language);
+        return tesseract;
+    }
+
+    private List<OcrWord> recognizeWords(Tesseract tesseract, BufferedImage image) {
+        List<Word> recognizedWords = tesseract.getWords(image, ITessAPI.TessPageIteratorLevel.RIL_WORD);
+        return recognizedWords.stream()
                 .filter(word -> word.getText() != null && !word.getText().isBlank())
                 .map(word -> new OcrWord(word.getText().trim(), word.getBoundingBox()))
                 .toList();
-        List<List<String>> table = toBoqRows(words, image.getWidth(), image.getHeight());
-        return table.size() > 1 ? List.of(table) : List.of();
+    }
+
+    List<List<String>> readPositionedGrid(BufferedImage image, List<OcrWord> words,
+                                          double pageWidth, double pageHeight, TableLayout layout, int pageNumber) {
+        double scaleX = image.getWidth() / pageWidth;
+        double scaleY = image.getHeight() / pageHeight;
+        List<OcrWord> scaledWords = words.stream()
+                .map(word -> new OcrWord(word.text, new Rectangle(
+                        (int) Math.round(word.box.x * scaleX), (int) Math.round(word.box.y * scaleY),
+                        (int) Math.round(word.box.width * scaleX), (int) Math.round(word.box.height * scaleY))))
+                .toList();
+
+        for (OcrTableGrid grid : OcrTableGrid.findCandidates(image)) {
+            List<String> headers = readPositionedRow(scaledWords, grid.edges(), grid.top(), grid.headerBottom(),
+                    image.getHeight());
+            if (PdfFileService.isStructuredBoqHeader(headers)) {
+                layout.remember(grid, headers, image.getWidth(), pageNumber);
+                return readPositionedBody(image, scaledWords, grid, headers);
+            }
+        }
+        OcrTableGrid grid = layout.continuation(image, pageNumber);
+        if (grid == null) return List.of();
+        layout.remember(grid, layout.headers, image.getWidth(), pageNumber);
+        return readPositionedBody(image, scaledWords, grid, layout.headers);
+    }
+
+    private List<List<String>> readPositionedBody(BufferedImage image, List<OcrWord> words,
+                                                  OcrTableGrid grid, List<String> headers) {
+        List<List<String>> rows = new ArrayList<>();
+        rows.add(headers);
+        List<Integer> rowEdges = grid.rowEdges(image);
+        List<Rectangle> codeCells = new ArrayList<>();
+        List<String> fields = headers.stream().map(PdfFileService::boqHeaderField).toList();
+        int codeColumn = fields.indexOf("code");
+        int quantityColumn = fields.indexOf("quantity");
+        for (int i = 0; i + 1 < rowEdges.size(); i++) {
+            int top = rowEdges.get(i);
+            if (top < grid.headerBottom()) continue;
+            int bottom = rowEdges.get(i + 1);
+            List<String> row = readPositionedRow(words, grid.edges(), top, bottom, image.getHeight());
+            if (row.stream().allMatch(String::isBlank)) continue;
+            rows.add(new ArrayList<>(row));
+            if (codeColumn >= 0 && quantityColumn >= 0 && !row.get(quantityColumn).isBlank()) {
+                int left = grid.edges().get(codeColumn);
+                int right = grid.edges().get(codeColumn + 1);
+                codeCells.add(new Rectangle(left, top, right - left, bottom - top));
+            } else {
+                codeCells.add(null);
+            }
+        }
+        recoverCodeSeparators(image, rows, codeCells, codeColumn);
+        return rows;
+    }
+
+    private void recoverCodeSeparators(BufferedImage image, List<List<String>> rows, List<Rectangle> cells,
+                                       int codeColumn) {
+        if (codeColumn < 0) return;
+        int expectedSeparators = 0;
+        for (int i = 0; i < cells.size(); i++) {
+            String code = rows.get(i + 1).get(codeColumn);
+            if (cells.get(i) != null && code.matches("\\d+(?:\\.\\d+)+")) {
+                expectedSeparators = Math.max(expectedSeparators, (int) code.chars().filter(c -> c == '.').count());
+            }
+        }
+        if (expectedSeparators < 2) return;
+        Tesseract tesseract = null;
+        for (int i = 0; i < cells.size(); i++) {
+            Rectangle cell = cells.get(i);
+            List<String> row = rows.get(i + 1);
+            String code = row.get(codeColumn);
+            if (cell == null || cell.width <= 14 || cell.height <= 14 || !code.matches("\\d+(?:\\.\\d+)*")
+                    || code.chars().filter(c -> c == '.').count() >= expectedSeparators) continue;
+            try {
+                if (tesseract == null) {
+                    tesseract = createTesseract();
+                    tesseract.setPageSegMode(ITessAPI.TessPageSegMode.PSM_SINGLE_LINE);
+                }
+                String recognized = tesseract.doOCR(image.getSubimage(cell.x + 7, cell.y + 7,
+                        cell.width - 14, cell.height - 14)).strip();
+                if (recognized.matches("\\d+(?:\\.\\d+)+")
+                        && recognized.chars().filter(c -> c == '.').count() > code.chars().filter(c -> c == '.').count()
+                        && recognized.replace(".", "").equals(code.replace(".", ""))) {
+                    row.set(codeColumn, recognized);
+                }
+            } catch (IOException | IllegalStateException | LinkageError unavailable) {
+                return;
+            } catch (TesseractException unreadableCell) {
+                // Keep the embedded value if OCR cannot read this cell.
+            }
+        }
+    }
+
+    private List<String> readPositionedRow(List<OcrWord> words, List<Integer> edges, int top, int bottom,
+                                            int imageHeight) {
+        List<List<OcrWord>> columns = new ArrayList<>();
+        for (int i = 1; i < edges.size(); i++) columns.add(new ArrayList<>());
+        for (OcrWord word : words) {
+            if (word.centerY() < top || word.centerY() >= bottom) continue;
+            for (int column = 0; column < columns.size(); column++) {
+                if (word.centerX() >= edges.get(column) && word.centerX() < edges.get(column + 1)) {
+                    columns.get(column).add(word);
+                    break;
+                }
+            }
+        }
+        return columns.stream()
+                .map(column -> String.join(" ", groupLines(column, imageHeight, true).stream()
+                        .map(WordLine::text).toList()))
+                .toList();
+    }
+
+    private List<String> readGridHeaders(Tesseract tesseract, BufferedImage image, OcrTableGrid grid)
+            throws Exception {
+        List<Integer> edges = grid.edges();
+        int last = edges.size() - 1;
+        int[] starts = new int[edges.size()];
+        starts[0] = starts[last] = grid.top();
+        for (int i = 1; i < last; i++) {
+            starts[i] = grid.dividerStart(image, edges.get(i));
+        }
+        List<String> headers = new ArrayList<>();
+        tesseract.setPageSegMode(ITessAPI.TessPageSegMode.PSM_SINGLE_BLOCK);
+        try {
+            for (int left = 0; left < last; ) {
+                int right = left + 1;
+                int splitY = starts[right];
+                if (splitY > grid.top() + (grid.headerBottom() - grid.top()) / 5
+                        && splitY < grid.headerBottom() - 8) {
+                    while (right < last && Math.abs(starts[right] - splitY) <= 5) right++;
+                    String parent = readHeaderCell(tesseract, image, edges.get(left), edges.get(right), grid.top(), splitY);
+                    for (int i = left; i < right; i++) {
+                        String child = readHeaderCell(tesseract, image, edges.get(i), edges.get(i + 1), splitY, grid.headerBottom());
+                        headers.add(append(parent, child));
+                    }
+                } else {
+                    headers.add(readHeaderCell(tesseract, image, edges.get(left), edges.get(right), grid.top(), grid.headerBottom()));
+                }
+                left = right;
+            }
+        } finally {
+            tesseract.setPageSegMode(ITessAPI.TessPageSegMode.PSM_AUTO);
+        }
+        return headers;
+    }
+
+    private String readHeaderCell(Tesseract tesseract, BufferedImage image, int left, int right,
+                                  int top, int bottom) throws Exception {
+        int inset = 5;
+        return tesseract.doOCR(image.getSubimage(left + inset, top + inset,
+                        right - left - 2 * inset, bottom - top - 2 * inset))
+                .replaceAll("\\s+", " ").strip();
+    }
+
+    private List<List<String>> readGridRows(Tesseract tesseract, BufferedImage image, OcrTableGrid grid,
+                                            List<String> headers) throws Exception {
+        List<Integer> edges = grid.edges();
+        double[] boundaries = edges.subList(1, edges.size() - 1).stream().mapToDouble(Integer::doubleValue).toArray();
+        List<OcrWord> body = new ArrayList<>();
+        List<String> fields = headers.stream().map(PdfFileService::boqHeaderField).toList();
+        int top = grid.headerBottom() + 5;
+        int height = grid.bottom() - top - 5;
+        for (int column = 0; column < headers.size(); column++) {
+            int left = edges.get(column) + 5;
+            int width = edges.get(column + 1) - left - 5;
+            BufferedImage columnImage = image.getSubimage(left, top, width, height);
+            String field = fields.get(column);
+            if (field.equals("code") || field.equals("quantity")) {
+                readIsolatedLines(tesseract, columnImage, left, top, body);
+                continue;
+            }
+            tesseract.setPageSegMode(ITessAPI.TessPageSegMode.PSM_SINGLE_COLUMN);
+            for (OcrWord word : recognizeWords(tesseract, columnImage)) {
+                if (word.text.matches("[-–—|]+")) continue;
+                Rectangle pageBox = new Rectangle(word.box);
+                pageBox.translate(left, top);
+                body.add(new OcrWord(word.text, pageBox));
+            }
+        }
+        List<List<String>> rows = new ArrayList<>();
+        rows.add(headers);
+        List<WordLine> lines = groupLines(body, image.getHeight(), true);
+        int codeColumn = fields.indexOf("code");
+        int descriptionColumn = fields.indexOf("description");
+        WordLine previousLine = null;
+        boolean pendingDescription = false;
+        for (WordLine line : lines) {
+            if (isPageHeaderOrFooter(line)) continue;
+            List<String> row = new ArrayList<>(Collections.nCopies(headers.size(), ""));
+            line.words.stream().sorted(Comparator.comparingDouble(OcrWord::centerX)).forEach(word -> {
+                int column = columnFor(word.centerX(), boundaries);
+                row.set(column, append(row.get(column), word.text));
+            });
+            boolean nearPrevious = previousLine != null
+                    && line.centerY() - previousLine.centerY() <= Math.max(line.height(), previousLine.height()) * 1.1;
+            if (nearPrevious && codeColumn >= 0 && descriptionColumn >= 0) {
+                List<String> previous = rows.getLast();
+                if (!row.get(codeColumn).isBlank() && row.get(descriptionColumn).isBlank()
+                        && isDescriptionOnly(previous, descriptionColumn)) {
+                    row.set(descriptionColumn, previous.get(descriptionColumn));
+                    rows.removeLast();
+                    pendingDescription = true;
+                } else if (!previous.get(codeColumn).isBlank() && isDescriptionOnly(row, descriptionColumn)
+                        && (pendingDescription || row.get(descriptionColumn).startsWith("("))) {
+                    previous.set(descriptionColumn, append(previous.get(descriptionColumn), row.get(descriptionColumn)));
+                    previousLine = line;
+                    continue;
+                } else {
+                    pendingDescription = false;
+                }
+            } else {
+                pendingDescription = false;
+            }
+            rows.add(row);
+            previousLine = line;
+        }
+        return rows;
+    }
+
+    private boolean isDescriptionOnly(List<String> row, int descriptionColumn) {
+        String description = row.get(descriptionColumn);
+        return !description.isBlank() && (description.startsWith("(") || !isHeadingTitle(description))
+                && row.stream().filter(value -> !value.isBlank()).count() == 1;
+    }
+
+    private void readIsolatedLines(Tesseract tesseract, BufferedImage column, int left, int top,
+                                   List<OcrWord> body) throws Exception {
+        tesseract.setPageSegMode(ITessAPI.TessPageSegMode.PSM_SINGLE_LINE);
+        int start = -1;
+        int lastInk = -1;
+        int width = column.getWidth();
+        for (int y = 0; y <= column.getHeight() + 3; y++) {
+            int darkPixels = 0;
+            if (y < column.getHeight()) {
+                for (int x = 0; x < width; x++) {
+                    if ((column.getRGB(x, y) & 0xff) < 128) darkPixels++;
+                }
+            }
+            if (darkPixels >= 2 && darkPixels < width * 0.7) {
+                if (start < 0) start = y;
+                lastInk = y;
+            } else if (start >= 0 && y - lastInk > 3) {
+                if (lastInk - start >= 4) {
+                    int from = Math.max(0, start - 3);
+                    int to = Math.min(column.getHeight(), lastInk + 4);
+                    String text = tesseract.doOCR(column.getSubimage(0, from, width, to - from)).strip();
+                    if (!text.isBlank()) {
+                        body.add(new OcrWord(text, new Rectangle(left, top + start, width, lastInk - start + 1)));
+                    }
+                }
+                start = -1;
+            }
+        }
+    }
+
+    static final class TableLayout {
+        private List<Integer> edges = List.of();
+        private List<String> headers = List.of();
+        private int width;
+        private int pageNumber;
+
+        void remember(OcrTableGrid grid, List<String> headers, int width, int pageNumber) {
+            this.edges = grid.edges();
+            this.headers = headers;
+            this.width = width;
+            this.pageNumber = pageNumber;
+        }
+
+        OcrTableGrid continuation(BufferedImage image, int nextPage) {
+            if (edges.isEmpty() || nextPage != pageNumber + 1) return null;
+            return OcrTableGrid.continuation(image, edges, width);
+        }
     }
 
     private Path resolveTessdataPath() throws IOException {
@@ -248,6 +541,10 @@ public class JavaOcrTableService {
     }
 
     private List<WordLine> groupLines(List<OcrWord> words, int imageHeight) {
+        return groupLines(words, imageHeight, false);
+    }
+
+    private List<WordLine> groupLines(List<OcrWord> words, int imageHeight, boolean gridAligned) {
         List<OcrWord> ordered = words.stream()
                 .sorted(Comparator.comparingDouble(OcrWord::centerY).thenComparingDouble(OcrWord::centerX))
                 .toList();
@@ -255,7 +552,7 @@ public class JavaOcrTableService {
         for (OcrWord word : ordered) {
             WordLine line = lines.stream()
                     .filter(candidate -> Math.abs(candidate.centerY() - word.centerY())
-                            <= Math.max(5.0, Math.min(word.box.height * 1.6, imageHeight * 0.015)))
+                            <= Math.max(5.0, Math.min(word.box.height * (gridAligned ? 0.52 : 1.6), imageHeight * 0.015)))
                     .min(Comparator.comparingDouble(candidate ->
                             Math.abs(candidate.centerY() - word.centerY())))
                     .orElse(null);
