@@ -34,6 +34,7 @@ public class SecurityConfig {
 		AuthenticationManagerBuilder authBuilder = http.getSharedObject(AuthenticationManagerBuilder.class);
         authBuilder.userDetailsService(userDetailsService()).passwordEncoder(bCryptPasswordEncoder());
 		return http.csrf(AbstractHttpConfigurer::disable)
+				.headers(headers -> headers.frameOptions(frame -> frame.disable()))
 				.cors(cors -> cors.configurationSource(corsConfigurationSource))
 				.authorizeHttpRequests(requests -> requests
 						.requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
